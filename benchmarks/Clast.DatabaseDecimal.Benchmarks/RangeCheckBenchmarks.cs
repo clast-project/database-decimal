@@ -16,7 +16,8 @@ namespace Clast.DatabaseDecimal.Benchmarks;
 /// <remarks>
 /// Throw against Ignore on the same add is the cost of the check inside a
 /// kernel. The direct-call rows run the checks on finished output outside any
-/// kernel: Validate128p38 is the SIMD screen, Validate128p19 and IndexOf128p38
+/// kernel: Validate128p38 and Validate256p76 are the SIMD top-limb screen,
+/// Validate256p50 the SIMD upper-half screen, Validate128p19 and IndexOf128p38
 /// the exact scalar loop (p19 has no screen), and the Mask rows the same
 /// comparisons writing a mask. The precisions are chosen to land on each branch the
 /// wide checks could take: p38 and p76 have a non-zero top 64-bit limb in
@@ -102,6 +103,8 @@ public class RangeCheckBenchmarks
     // --- the checks called directly on finished output, outside any kernel ---
     [Benchmark] public void Validate128p38() => DecimalRange.Validate(O, T38);
     [Benchmark] public void Validate128p19() => DecimalRange.Validate(O, T19);
+    [Benchmark] public void Validate256p76() => DecimalRange.Validate(O2, T76);
+    [Benchmark] public void Validate256p50() => DecimalRange.Validate(O2, T50);
     [Benchmark] public int IndexOf128p38() => DecimalRange.IndexOfOutOfRange(O, T38);
     [Benchmark] public int Mask128p38() => DecimalRange.WriteOutOfRangeMask(O, T38, _mask);
     [Benchmark] public int Mask256p76() => DecimalRange.WriteOutOfRangeMask(O2, T76, _mask);
