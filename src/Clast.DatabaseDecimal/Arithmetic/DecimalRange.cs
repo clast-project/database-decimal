@@ -325,9 +325,21 @@ public static class DecimalRange
         if (Vector.IsHardwareAccelerated && BitConverter.IsLittleEndian
             && Vector<long>.Count % 2 == 0 && values.Length >= Vector<long>.Count / 2)
         {
-            long h = (long)(ulong)((bound - Int128.One) >> 64);
-            if (h > 0 && !TopLimbsMayExceed(MemoryMarshal.Cast<Int128, long>(values), 2, h))
-                return false;
+            Int128 max = bound - Int128.One;
+            long h = (long)(ulong)(max >> 64);
+            ReadOnlySpan<long> words = MemoryMarshal.Cast<Int128, long>(values);
+            if (h > 0)
+            {
+                if (!TopLimbsMayExceed(words, 2, h)) return false;
+            }
+#if NET8_0_OR_GREATER
+            else if (max > long.MaxValue && Vector<long>.Count <= 4)
+            {
+                // p19: h = 0 but max >= 2^63, so every element that is a
+                // sign-extended long is in range; the low limb needs no bound.
+                if (!TopPairsMayExceed(words, 2, 0L, long.MaxValue)) return false;
+            }
+#endif
         }
 #endif
 
@@ -374,7 +386,7 @@ public static class DecimalRange
 #if NET8_0_OR_GREATER
             else if (h2 > 0 && lanes <= 4)
             {
-                if (words.Length >= lanes && !UpperHalvesMayExceed(words, h2)) return false;
+                if (words.Length >= lanes && !TopPairsMayExceed(words, 4, RangeBias(h2), RangeLimit(h2))) return false;
             }
 #endif
         }
@@ -441,32 +453,35 @@ public static class DecimalRange
 
 #if NET8_0_OR_GREATER
     /// <summary>
-    /// Whether the upper 128-bit half (w3:w2) of any Int256 in
-    /// <paramref name="words"/> may lie outside [-h, h - 1]: true if some w2
-    /// is outside it, or some w3 is not the sign extension of its w2. False
-    /// means every element is in range; true means only that the exact
-    /// comparison has to decide. For two or four lanes.
+    /// Whether the top two limbs (t, the top, and u below it) of any element
+    /// of <paramref name="limbs"/> words may fail to be a sign-extended u in
+    /// the range given by <paramref name="lowBias"/> and
+    /// <paramref name="lowLimit"/>: true if some u is out of that range, or
+    /// some t is not the sign extension of its u. False means every element is
+    /// in range; true means only that the exact comparison has to decide. For
+    /// two or four lanes.
     /// </summary>
     /// <remarks>
-    /// Swapping adjacent lanes (one in-register shuffle) puts each w2 beside
-    /// its w3. In the w3 lane, w3 + (w2 >>> 63) is zero exactly when w3 is the
-    /// sign extension of w2, and with bias and limit both long.MinValue the
-    /// common compare trips on anything else. The loop and the partial last
-    /// vector are as in <see cref="TopLimbsMayExceed"/>.
+    /// Swapping adjacent lanes (one in-register shuffle) puts each u beside
+    /// its t. In the t lane, t + (u >>> 63) is zero exactly when t is the sign
+    /// extension of u, and with bias and limit both long.MinValue the common
+    /// compare trips on anything else. The loop and the partial last vector
+    /// are as in <see cref="TopLimbsMayExceed"/>.
     /// </remarks>
-    private static bool UpperHalvesMayExceed(ReadOnlySpan<long> words, long h)
+    private static bool TopPairsMayExceed(ReadOnlySpan<long> words, int limbs, long lowBias, long lowLimit)
     {
         int lanes = Vector<long>.Count;
-        int stride = Math.Max(1, 4 / lanes);
+        int stride = Math.Max(1, limbs / lanes);
         Span<long> biases = stackalloc long[lanes];
         Span<long> limits = stackalloc long[lanes];
         Span<long> mask = stackalloc long[lanes];
         for (int j = 0; j < lanes; j++)
         {
-            int limb = ((stride - 1) * lanes + j) & 3;
-            biases[j] = limb == 2 ? RangeBias(h) : limb == 3 ? long.MinValue : 0L;
-            limits[j] = limb == 2 ? RangeLimit(h) : limb == 3 ? long.MinValue : long.MaxValue;
-            mask[j] = limb == 3 ? -1L : 0L;
+            int limb = ((stride - 1) * lanes + j) % limbs;
+            bool u = limb == limbs - 2, t = limb == limbs - 1;
+            biases[j] = u ? lowBias : t ? long.MinValue : 0L;
+            limits[j] = u ? lowLimit : t ? long.MinValue : long.MaxValue;
+            mask[j] = t ? -1L : 0L;
         }
         var bias = new Vector<long>(biases);
         var limit = new Vector<long>(limits);
@@ -475,14 +490,14 @@ public static class DecimalRange
         ReadOnlySpan<Vector<long>> vv = MemoryMarshal.Cast<long, Vector<long>>(words);
         Vector<long> acc = Vector<long>.Zero;
         for (int k = stride - 1; k < vv.Length; k += stride)
-            acc |= UpperHalfTrips(vv[k], bias, limit, top);
+            acc |= TopPairTrips(vv[k], bias, limit, top);
         if (words.Length % lanes != 0)
-            acc |= UpperHalfTrips(new Vector<long>(words.Slice(words.Length - lanes)), bias, limit, top);
+            acc |= TopPairTrips(new Vector<long>(words.Slice(words.Length - lanes)), bias, limit, top);
         return acc != Vector<long>.Zero;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector<long> UpperHalfTrips(Vector<long> v, Vector<long> bias, Vector<long> limit, Vector<long> top) =>
+    private static Vector<long> TopPairTrips(Vector<long> v, Vector<long> bias, Vector<long> limit, Vector<long> top) =>
         Vector.GreaterThan(v + (Vector.ShiftRightLogical(SwapAdjacentLanes(v), 63) & top) + bias, limit);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
