@@ -14,19 +14,25 @@ namespace Clast.DatabaseDecimal.Tests;
 /// at every precision, around the bound and around each limb boundary of it.
 /// </summary>
 /// <remarks>
-/// Written for #11. <c>Validate</c> on Int128 screens each element's top limb
-/// with SIMD before the full comparison; the candidates sit exactly where an
+/// Written for #11. <c>Validate</c> screens each element's top limb (Int128,
+/// and Int256 from p58) or upper 128-bit half (Int256 p39-57) with SIMD before
+/// the full comparison; the candidates sit exactly where an
 /// off-by-one in a limb threshold would let an out-of-range value through, and
 /// the layouts put the offender in both the vector body and the partial last vector.
 /// </remarks>
 public class WideRangeCheckTests
 {
     // (length, offender index) pairs. With Vector<long>.Count of 2, 4 or 8,
-    // index 0 is always in the vector body; 70 of 71 (142 words) is reached
-    // only by the overlapping last vector for 4 and 8 lanes; a single element
-    // is below one vector for 4 and 8 lanes. Lengths past 64 put the
-    // offender's mask bit outside word 0.
-    private static readonly (int Length, int Offender)[] Layouts = { (1, 0), (70, 0), (70, 67), (71, 70) };
+    // index 0 is always in the vector body. Int128: 70 of 71 (142 words) is
+    // reached only by the overlapping last vector for 4 and 8 lanes, and a
+    // single element is below one vector for 4 and 8 lanes. Int256 p39-57
+    // (screened with pairs of loads one word apart): the last element of any
+    // span is reached only by the final overlapping pair for 4 and 8 lanes,
+    // a single element is below the screen's minimum, and 2 elements are the
+    // shortest span it screens. Lengths past 64 put the offender's mask bit
+    // outside word 0.
+    private static readonly (int Length, int Offender)[] Layouts =
+        { (1, 0), (2, 0), (2, 1), (70, 0), (70, 67), (71, 70) };
 
     public static IEnumerable<object[]> Precisions128() =>
         Enumerable.Range(1, DecimalType.MaxPrecision128).Select(p => new object[] { p });

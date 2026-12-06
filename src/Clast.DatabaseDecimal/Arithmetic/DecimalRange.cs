@@ -286,7 +286,7 @@ public static class DecimalRange
     /// <exception cref="OverflowException">Some element needs more than <c>type.Precision</c> digits.</exception>
     public static void Validate(ReadOnlySpan<Int256> values, DecimalType type)
     {
-        if (IndexOfOutOfRange(values, type) >= 0) ThrowOverflow(type);
+        if (AnyOutOfRange(values, type)) ThrowOverflow(type);
     }
 
     // ================================================================
@@ -323,8 +323,54 @@ public static class DecimalRange
             && Vector<long>.Count % 2 == 0 && values.Length >= Vector<long>.Count / 2)
         {
             long h = (long)(ulong)((bound - Int128.One) >> 64);
-            if (h > 0 && !TopLimbsMayExceed(MemoryMarshal.Cast<Int128, long>(values), h))
+            if (h > 0 && !TopLimbsMayExceed(MemoryMarshal.Cast<Int128, long>(values), 2, h))
                 return false;
+        }
+#endif
+
+        return IndexOfOutOfRange(values, type) >= 0;
+    }
+
+    // ================================================================
+    // "Is anything out of range" for Int256 — the same idea, with two screens.
+    // As longs an element is w0..w3, w3 the signed top limb, and
+    // max = 10^p - 1 has limbs h0..h3.
+    //
+    // p >= 58: h3 > 0, and exactly as for Int128, every element with
+    // -h3 <= w3 <= h3 - 1 is in range.
+    //
+    // p <= 57: h3 = 0 and 2 <= h2 < 2^63 (p >= 39). If w3 is the sign extension
+    // of w2, the upper half is the signed 64-bit s = w2 and v = s·2^128 + r with
+    // 0 <= r < 2^128, so -h2 <= s <= h2 - 1 bounds v to
+    // [-h2·2^128, h2·2^128 - 1], inside [-max, max]. Testing "w3 is the sign
+    // of w2" needs both words in one lane, so the screen loads the words twice,
+    // one word apart: where the first load holds w2, the second holds w3.
+    //
+    // Below p39 (only reachable by passing an Int128-tier type) both are 0 and
+    // the exact loop runs, as it does when either screen trips.
+    // ================================================================
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool AnyOutOfRange(ReadOnlySpan<Int256> values, DecimalType type)
+    {
+        if (!TryGetBound(type, out Int256 bound)) return false;
+
+#if NET5_0_OR_GREATER
+        int lanes = Vector<long>.Count;
+        if (Vector.IsHardwareAccelerated && BitConverter.IsLittleEndian && (lanes == 2 || lanes % 4 == 0))
+        {
+            UInt128 upper = (bound - Int256.One).Upper;
+            long h3 = (long)(ulong)(upper >> 64);
+            long h2 = (long)(ulong)upper;
+            ReadOnlySpan<long> words = MemoryMarshal.Cast<Int256, long>(values);
+            if (h3 > 0)
+            {
+                if (words.Length >= lanes && !TopLimbsMayExceed(words, 4, h3)) return false;
+            }
+            else if (h2 > 0)
+            {
+                if (words.Length > lanes && !UpperHalvesMayExceed(words, h2)) return false;
+            }
         }
 #endif
 
@@ -333,19 +379,26 @@ public static class DecimalRange
 
 #if NET5_0_OR_GREATER
     /// <summary>
-    /// Whether any top limb (odd index) of <paramref name="words"/> lies outside
-    /// [-h, h - 1]. False means every element is in range; true means only that
-    /// the exact comparison has to decide.
+    /// Whether the top limb of any element of <paramref name="limbs"/> words
+    /// lies outside [-h, h - 1]. False means every element is in range; true
+    /// means only that the exact comparison has to decide.
     /// </summary>
-    private static bool TopLimbsMayExceed(ReadOnlySpan<long> words, long h)
+    /// <remarks>
+    /// The lane count and <paramref name="limbs"/> are powers of two. When a
+    /// vector holds whole elements, every vector has its top limbs in the same
+    /// lanes. When it holds half an element (Int256 with two lanes), only the
+    /// second vector of each element has a top limb, and the others are skipped.
+    /// </remarks>
+    private static bool TopLimbsMayExceed(ReadOnlySpan<long> words, int limbs, long h)
     {
         int lanes = Vector<long>.Count;
+        int stride = Math.Max(1, limbs / lanes);
         Span<long> upper = stackalloc long[lanes];
         Span<long> lower = stackalloc long[lanes];
         for (int j = 0; j < lanes; j++)
         {
-            bool top = (j & 1) == 1;
-            upper[j] = top ? h - 1 : long.MaxValue;   // low limbs never trip
+            bool top = ((stride - 1) * lanes + j) % limbs == limbs - 1;
+            upper[j] = top ? h - 1 : long.MaxValue;   // other limbs never trip
             lower[j] = top ? -h : long.MinValue;
         }
         var hi = new Vector<long>(upper);
@@ -353,16 +406,16 @@ public static class DecimalRange
 
         ReadOnlySpan<Vector<long>> vv = MemoryMarshal.Cast<long, Vector<long>>(words);
         Vector<long> acc = Vector<long>.Zero;
-        for (int k = 0; k < vv.Length; k++)
+        for (int k = stride - 1; k < vv.Length; k += stride)
         {
             Vector<long> v = vv[k];
             acc |= Vector.GreaterThan(v, hi) | Vector.LessThan(v, lo);
         }
         // A partial last vector is covered by one more vector ending at the last
-        // word, overlapping words already screened. Both the word count and the
-        // lane count are even, so it starts on an element boundary and the top
-        // limbs stay in the odd lanes — the same comparison applies, with no
-        // scalar tail to keep in step (and no tail at all with two lanes).
+        // word, overlapping words already screened. It only arises when a vector
+        // holds whole elements; both counts are then multiples of the element
+        // size, so it starts on an element boundary and the same lanes apply,
+        // with no scalar tail to keep in step.
         if (words.Length % lanes != 0)
         {
             var last = new Vector<long>(words.Slice(words.Length - lanes));
@@ -370,6 +423,73 @@ public static class DecimalRange
         }
         return acc != Vector<long>.Zero;
     }
+
+    /// <summary>
+    /// Whether the upper 128-bit half (w3:w2) of any Int256 in
+    /// <paramref name="words"/> may lie outside [-h, h - 1]: true if some w2
+    /// is outside it, or some w3 is not the sign extension of its w2. False
+    /// means every element is in range; true means only that the exact
+    /// comparison has to decide. Needs more than one vector of words.
+    /// </summary>
+    private static bool UpperHalvesMayExceed(ReadOnlySpan<long> words, long h)
+    {
+        int lanes = Vector<long>.Count;
+        int n = words.Length;
+        ref long w = ref MemoryMarshal.GetReference(words);
+
+        // a is loaded at word s and b at s + 1. With four or more lanes, s steps
+        // over whole vectors from 0, so w2 is in lanes 2, 6, ...; with two
+        // lanes, s is word 1 of each element (w1, w2), w2 is in lane 1, and
+        // b = (w2, w3).
+        int s = lanes == 2 ? 1 : 0;
+        int step = lanes == 2 ? 4 : lanes;
+        UpperHalfLanes(s, h, out Vector<long> hi, out Vector<long> lo, out Vector<long> sel);
+        Vector<long> acc = Vector<long>.Zero;
+        for (; s + lanes < n; s += step)   // b, ending at word s + lanes, stays inside
+        {
+            Vector<long> a = LoadAt(ref w, s), b = LoadAt(ref w, s + 1);
+            acc |= Vector.GreaterThan(a, hi) | Vector.LessThan(a, lo)
+                 | ((b ^ Vector.LessThan(a, Vector<long>.Zero)) & sel);
+        }
+
+        // The loop stops short of the last element when b would run past the
+        // end; one more pair with b ending at the last word covers it. Its w2
+        // lanes differ from the loop's, so it gets its own bounds.
+        s = n - lanes - 1;
+        UpperHalfLanes(s, h, out hi, out lo, out sel);
+        {
+            Vector<long> a = LoadAt(ref w, s), b = LoadAt(ref w, s + 1);
+            acc |= Vector.GreaterThan(a, hi) | Vector.LessThan(a, lo)
+                 | ((b ^ Vector.LessThan(a, Vector<long>.Zero)) & sel);
+        }
+        return acc != Vector<long>.Zero;
+    }
+
+    /// <summary>
+    /// Bounds for a vector loaded at word <paramref name="start"/>: lanes on a
+    /// w2 get [-h, h - 1] and a set <paramref name="sel"/>; the rest never trip.
+    /// </summary>
+    private static void UpperHalfLanes(int start, long h, out Vector<long> hi, out Vector<long> lo, out Vector<long> sel)
+    {
+        int lanes = Vector<long>.Count;
+        Span<long> upper = stackalloc long[lanes];
+        Span<long> lower = stackalloc long[lanes];
+        Span<long> mask = stackalloc long[lanes];
+        for (int j = 0; j < lanes; j++)
+        {
+            bool w2 = ((start + j) & 3) == 2;
+            upper[j] = w2 ? h - 1 : long.MaxValue;
+            lower[j] = w2 ? -h : long.MinValue;
+            mask[j] = w2 ? -1L : 0L;
+        }
+        hi = new Vector<long>(upper);
+        lo = new Vector<long>(lower);
+        sel = new Vector<long>(mask);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector<long> LoadAt(ref long words, int index) =>
+        Unsafe.ReadUnaligned<Vector<long>>(ref Unsafe.As<long, byte>(ref Unsafe.Add(ref words, index)));
 #endif
 
     // ================================================================
