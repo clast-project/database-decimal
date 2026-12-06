@@ -301,11 +301,10 @@ public static class DecimalRange
     // only look at one 64-bit lane in two. With h = 0 (p <= 19) that range is
     // empty, so the exact loop runs as before.
     //
-    // The scalar exact loop was most of the cost of a 128-bit add with
-    // DecimalOverflow.Throw: about 45 us of 133 us over 65536 elements on an
-    // i9-12900K. The screen brought that to about 5 us there, and was neutral
-    // on an Apple M4, where Vector<long> has two lanes rather than four
-    // (issue #11).
+    // On an i9-12900K (.NET 10, 65536 elements, RangeCheckBenchmarks) the
+    // screen takes the check from about 41 us to 13 us, and a 128-bit add with
+    // DecimalOverflow.Throw from 98 us to 72 us. It was neutral on an Apple
+    // M4, where Vector<long> has two lanes rather than four (issue #11).
     //
     // NoInlining because Validate inlines into the span kernels, and this loop
     // inlined there would compete for their inlining budget; see

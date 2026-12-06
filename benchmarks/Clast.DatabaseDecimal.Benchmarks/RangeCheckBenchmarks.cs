@@ -24,21 +24,22 @@ namespace Clast.DatabaseDecimal.Benchmarks;
 /// <code>
 /// dotnet run -c Release -f net10.0 --project benchmarks/Clast.DatabaseDecimal.Benchmarks -- --filter '*RangeCheck*' --job medium
 /// </code>
-/// Results have so far been measured on ARM64 only; x64 may differ, since
-/// Vector&lt;long&gt; has four lanes there rather than two.
+/// Measure on both ARM64 and x64: Vector&lt;long&gt; has two lanes on NEON
+/// and four on AVX2, and the SIMD screen behind Validate128p38 is neutral on
+/// an M4 Pro but roughly 3x faster than the exact loop on an i9-12900K.
 /// </remarks>
 public class RangeCheckBenchmarks
 {
     [Params(65536)] public int N;
 
     /// <summary>
-    /// Byte offset of every buffer from a 64-byte boundary. Array data is only
-    /// 8- or 16-byte aligned and lands differently per process, which put
-    /// 256-bit rows on an i9-12900K into several modes up to ~2x apart. At 0,
-    /// no element straddles a cache line; at 16, every other Int256 does
-    /// (Int128 never does).
+    /// Byte offset of every buffer from a 64-byte boundary. The buffers are
+    /// pinned and aligned so each process measures the same layout: with plain
+    /// arrays, 256-bit rows on an i9-12900K split into modes up to ~2x apart.
+    /// Offsets 0 and 16 (every other Int256 straddling a cache line) measured
+    /// the same there, so only 0 is run; raise it here to re-check.
     /// </summary>
-    [Params(0, 16)] public int Offset;
+    private const int Offset = 0;
 
     private byte[] _lb = null!, _rb = null!, _ob = null!, _lb2 = null!, _rb2 = null!, _ob2 = null!;
     private int _lo, _ro, _oo, _lo2, _ro2, _oo2;
