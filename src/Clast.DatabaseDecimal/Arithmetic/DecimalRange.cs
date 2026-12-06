@@ -384,6 +384,21 @@ public static class DecimalRange
     }
 
 #if NET5_0_OR_GREATER
+    // The screens test each lane with a single signed compare, since on x64
+    // vpcmpgtq (like the shuffle below) issues on one port only and two
+    // compares per vector made the loops port-bound rather than memory-bound.
+    // For a range, -h <= x <= h - 1 is (ulong)(x + h) <= 2h - 1, and adding
+    // long.MinValue to both sides turns that unsigned compare into a signed
+    // one: the lane trips when x + bias > limit, with bias = h + MinValue and
+    // limit = 2h - 1 + MinValue (wrapping). A lane with bias 0 and limit
+    // MaxValue never trips.
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long RangeBias(long h) => unchecked(h + long.MinValue);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long RangeLimit(long h) => unchecked(2 * h - 1 + long.MinValue);
+
     /// <summary>
     /// Whether the top limb of any element of <paramref name="limbs"/> words
     /// lies outside [-h, h - 1]. False means every element is in range; true
@@ -399,34 +414,28 @@ public static class DecimalRange
     {
         int lanes = Vector<long>.Count;
         int stride = Math.Max(1, limbs / lanes);
-        Span<long> upper = stackalloc long[lanes];
-        Span<long> lower = stackalloc long[lanes];
+        Span<long> biases = stackalloc long[lanes];
+        Span<long> limits = stackalloc long[lanes];
         for (int j = 0; j < lanes; j++)
         {
             bool top = ((stride - 1) * lanes + j) % limbs == limbs - 1;
-            upper[j] = top ? h - 1 : long.MaxValue;   // other limbs never trip
-            lower[j] = top ? -h : long.MinValue;
+            biases[j] = top ? RangeBias(h) : 0L;
+            limits[j] = top ? RangeLimit(h) : long.MaxValue;   // other limbs never trip
         }
-        var hi = new Vector<long>(upper);
-        var lo = new Vector<long>(lower);
+        var bias = new Vector<long>(biases);
+        var limit = new Vector<long>(limits);
 
         ReadOnlySpan<Vector<long>> vv = MemoryMarshal.Cast<long, Vector<long>>(words);
         Vector<long> acc = Vector<long>.Zero;
         for (int k = stride - 1; k < vv.Length; k += stride)
-        {
-            Vector<long> v = vv[k];
-            acc |= Vector.GreaterThan(v, hi) | Vector.LessThan(v, lo);
-        }
+            acc |= Vector.GreaterThan(vv[k] + bias, limit);
         // A partial last vector is covered by one more vector ending at the last
         // word, overlapping words already screened. It only arises when a vector
         // holds whole elements; both counts are then multiples of the element
         // size, so it starts on an element boundary and the same lanes apply,
         // with no scalar tail to keep in step.
         if (words.Length % lanes != 0)
-        {
-            var last = new Vector<long>(words.Slice(words.Length - lanes));
-            acc |= Vector.GreaterThan(last, hi) | Vector.LessThan(last, lo);
-        }
+            acc |= Vector.GreaterThan(new Vector<long>(words.Slice(words.Length - lanes)) + bias, limit);
         return acc != Vector<long>.Zero;
     }
 
@@ -440,40 +449,41 @@ public static class DecimalRange
     /// </summary>
     /// <remarks>
     /// Swapping adjacent lanes (one in-register shuffle) puts each w2 beside
-    /// its w3, so the sign test needs no second, misaligned load. The loop
-    /// and the partial last vector are as in <see cref="TopLimbsMayExceed"/>.
+    /// its w3. In the w3 lane, w3 + (w2 >>> 63) is zero exactly when w3 is the
+    /// sign extension of w2, and with bias and limit both long.MinValue the
+    /// common compare trips on anything else. The loop and the partial last
+    /// vector are as in <see cref="TopLimbsMayExceed"/>.
     /// </remarks>
     private static bool UpperHalvesMayExceed(ReadOnlySpan<long> words, long h)
     {
         int lanes = Vector<long>.Count;
         int stride = Math.Max(1, 4 / lanes);
-        Span<long> upper = stackalloc long[lanes];
-        Span<long> lower = stackalloc long[lanes];
+        Span<long> biases = stackalloc long[lanes];
+        Span<long> limits = stackalloc long[lanes];
         Span<long> mask = stackalloc long[lanes];
         for (int j = 0; j < lanes; j++)
         {
             int limb = ((stride - 1) * lanes + j) & 3;
-            upper[j] = limb == 2 ? h - 1 : long.MaxValue;   // w0, w1, w3 never trip
-            lower[j] = limb == 2 ? -h : long.MinValue;
-            mask[j] = limb == 3 ? -1L : 0L;                  // w3 must equal sign(w2)
+            biases[j] = limb == 2 ? RangeBias(h) : limb == 3 ? long.MinValue : 0L;
+            limits[j] = limb == 2 ? RangeLimit(h) : limb == 3 ? long.MinValue : long.MaxValue;
+            mask[j] = limb == 3 ? -1L : 0L;
         }
-        var hi = new Vector<long>(upper);
-        var lo = new Vector<long>(lower);
+        var bias = new Vector<long>(biases);
+        var limit = new Vector<long>(limits);
         var top = new Vector<long>(mask);
 
         ReadOnlySpan<Vector<long>> vv = MemoryMarshal.Cast<long, Vector<long>>(words);
         Vector<long> acc = Vector<long>.Zero;
         for (int k = stride - 1; k < vv.Length; k += stride)
-            acc |= UpperHalfTrips(vv[k], hi, lo, top);
+            acc |= UpperHalfTrips(vv[k], bias, limit, top);
         if (words.Length % lanes != 0)
-            acc |= UpperHalfTrips(new Vector<long>(words.Slice(words.Length - lanes)), hi, lo, top);
+            acc |= UpperHalfTrips(new Vector<long>(words.Slice(words.Length - lanes)), bias, limit, top);
         return acc != Vector<long>.Zero;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector<long> UpperHalfTrips(Vector<long> v, Vector<long> hi, Vector<long> lo, Vector<long> top) =>
-        Vector.GreaterThan(v, hi) | Vector.LessThan(v, lo)
-        | ((v ^ Vector.LessThan(SwapAdjacentLanes(v), Vector<long>.Zero)) & top);
+    private static Vector<long> UpperHalfTrips(Vector<long> v, Vector<long> bias, Vector<long> limit, Vector<long> top) =>
+        Vector.GreaterThan(v + (Vector.ShiftRightLogical(SwapAdjacentLanes(v), 63) & top) + bias, limit);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector<long> SwapAdjacentLanes(Vector<long> v) =>
