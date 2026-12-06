@@ -17,8 +17,8 @@ namespace Clast.DatabaseDecimal.Benchmarks;
 /// Throw against Ignore on the same add is the cost of the check inside a
 /// kernel. The direct-call rows run the checks on finished output outside any
 /// kernel: Validate128p38 and Validate256p76 are the SIMD top-limb screen,
-/// Validate256p50 the SIMD upper-half screen, Validate128p19 and IndexOf128p38
-/// the exact scalar loop (p19 has no screen), and the Mask rows the same
+/// Validate128p19 and Validate256p50 the SIMD top-pair (sign extension)
+/// screen, IndexOf128p38 the exact scalar loop, and the Mask rows the same
 /// comparisons writing a mask. The precisions are chosen to land on each branch the
 /// wide checks could take: p38 and p76 have a non-zero top 64-bit limb in
 /// their bound, p50 has it only in the upper 128-bit half, and p19 in neither.
@@ -28,6 +28,8 @@ namespace Clast.DatabaseDecimal.Benchmarks;
 /// Measure on both ARM64 and x64: Vector&lt;long&gt; has two lanes on NEON
 /// and four on AVX2, and the SIMD screen behind Validate128p38 is neutral on
 /// an M4 Pro but roughly 3x faster than the exact loop on an i9-12900K.
+/// The 256-bit spans (2 MB) do not fit in the 12900K's L2, so the Validate256
+/// rows there are bound by reading the span rather than by the comparisons.
 /// </remarks>
 public class RangeCheckBenchmarks
 {

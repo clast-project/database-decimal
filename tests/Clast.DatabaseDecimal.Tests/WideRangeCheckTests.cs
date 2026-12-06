@@ -14,23 +14,23 @@ namespace Clast.DatabaseDecimal.Tests;
 /// at every precision, around the bound and around each limb boundary of it.
 /// </summary>
 /// <remarks>
-/// Written for #11. <c>Validate</c> screens each element's top limb (Int128,
-/// and Int256 from p58) or upper 128-bit half (Int256 p39-57) with SIMD before
-/// the full comparison; the candidates sit exactly where an
+/// Written for #11. <c>Validate</c> screens each element's top limb (Int128
+/// p20-38, Int256 p58-76) or the sign extension of its top two limbs (Int128
+/// p19, Int256 p39-57) with SIMD before the full comparison; the candidates sit exactly where an
 /// off-by-one in a limb threshold would let an out-of-range value through, and
 /// the layouts put the offender in both the vector body and the partial last vector.
 /// </remarks>
 public class WideRangeCheckTests
 {
-    // (length, offender index) pairs. With Vector<long>.Count of 2, 4 or 8,
-    // index 0 is always in the vector body. Int128: 70 of 71 (142 words) is
-    // reached only by the overlapping last vector for 4 and 8 lanes, and a
-    // single element is below one vector for 4 and 8 lanes. Int256 p39-57
-    // (screened with pairs of loads one word apart): the last element of any
-    // span is reached only by the final overlapping pair for 4 and 8 lanes,
-    // a single element is below the screen's minimum, and 2 elements are the
-    // shortest span it screens. Lengths past 64 put the offender's mask bit
-    // outside word 0.
+    // (length, offender index) pairs, for Vector<long>.Count of 2, 4 or 8.
+    // Int128 (2 words): 1 element is below one vector for 4 and 8 lanes;
+    // 2 elements fill one 4-lane vector exactly; 70 of 71 (142 words) is
+    // reached only by the overlapping last vector for 4 and 8 lanes.
+    // Int256 (4 words): with 2 lanes each element spans two vectors, and only
+    // the second is screened; with 4 lanes each element is one vector; with 8,
+    // 70 of 71 is again in the overlapping last vector. Index 0 is always in
+    // the vector body. Lengths past 64 put the offender's mask bit outside
+    // word 0.
     private static readonly (int Length, int Offender)[] Layouts =
         { (1, 0), (2, 0), (2, 1), (70, 0), (70, 67), (71, 70) };
 

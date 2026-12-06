@@ -301,13 +301,19 @@ public static class DecimalRange
     //     t <= h - 1  implies  v <= h·2^64 - 1 <= max, and
     //     t >= -h     implies  v >= -h·2^64     >= -max,
     // so every element with -h <= t <= h - 1 is in range, and the screen need
-    // only look at one 64-bit lane in two. With h = 0 (p <= 19) that range is
-    // empty, so the exact loop runs as before.
+    // only look at one 64-bit lane in two.
+    //
+    // With h = 0 (p <= 19) that range is empty. At p19, though, max >= 2^63,
+    // so every element whose top limb is the sign extension of its low limb
+    // (v is a long) is in range; TopPairsMayExceed tests that, the same screen
+    // Int256 uses below p58. Below p19 (only reachable by passing an Int64-tier
+    // type) the exact loop runs, as it does when a screen trips.
     //
     // On an i9-12900K (.NET 10, 65536 elements, RangeCheckBenchmarks) the
     // screen takes the check from about 41 us to 13 us, and a 128-bit add with
-    // DecimalOverflow.Throw from 98 us to 72 us. It was neutral on an Apple
-    // M4, where Vector<long> has two lanes rather than four (issue #11).
+    // DecimalOverflow.Throw from 98 us to 72 us; at p19 they go from 48 us to
+    // 19 us and from about 104 us to 77 us. The p38 screen was neutral on an
+    // Apple M4, where Vector<long> has two lanes rather than four (issue #11).
     //
     // NoInlining because Validate inlines into the span kernels, and this loop
     // inlined there would compete for their inlining budget; see
@@ -361,6 +367,12 @@ public static class DecimalRange
     // the same lane, which one shuffle swapping adjacent lanes provides. (A
     // second load one word along did the same but split a cache line on every
     // other element and was slower than the exact loop on an i9-12900K.)
+    //
+    // On an i9-12900K (.NET 10, 65536 elements) the check goes from about
+    // 40 us to 34 us at p76 and from 51 us to 37 us at p50, and a 256-bit add
+    // with DecimalOverflow.Throw from about 166 us to 160 us and 175 us to
+    // 162 us. At this size the 2 MB span is past L2, and even the screens are
+    // bound by reading it.
     //
     // Below p39 (only reachable by passing an Int128-tier type) both are 0 and
     // the exact loop runs, as it does when either screen trips.
