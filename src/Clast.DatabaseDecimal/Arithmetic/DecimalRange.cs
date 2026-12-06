@@ -279,7 +279,7 @@ public static class DecimalRange
     /// <exception cref="OverflowException">Some element needs more than <c>type.Precision</c> digits.</exception>
     public static void Validate(ReadOnlySpan<Int128> values, DecimalType type)
     {
-        if (IndexOfOutOfRange(values, type) >= 0) ThrowOverflow(type);
+        if (AnyOutOfRange(values, type)) ThrowOverflow(type);
     }
 
     /// <summary>Throws if any element does not fit the type's precision.</summary>
@@ -288,6 +288,90 @@ public static class DecimalRange
     {
         if (IndexOfOutOfRange(values, type) >= 0) ThrowOverflow(type);
     }
+
+    // ================================================================
+    // "Is anything out of range" for Int128 — screen the top limbs with SIMD,
+    // and fall back to the exact comparison only if the screen trips.
+    //
+    // Write max = 10^p - 1 as h·2^64 + l, and an element as v = t·2^64 + u
+    // with t its signed top limb and 0 <= u < 2^64. Then
+    //     t <= h - 1  implies  v <= h·2^64 - 1 <= max, and
+    //     t >= -h     implies  v >= -h·2^64     >= -max,
+    // so every element with -h <= t <= h - 1 is in range, and the screen need
+    // only look at one 64-bit lane in two. With h = 0 (p <= 19) that range is
+    // empty, so the exact loop runs as before.
+    //
+    // The scalar exact loop was most of the cost of a 128-bit add with
+    // DecimalOverflow.Throw: about 45 us of 133 us over 65536 elements on an
+    // i9-12900K. The screen brought that to about 5 us there, and was neutral
+    // on an Apple M4, where Vector<long> has two lanes rather than four
+    // (issue #11).
+    //
+    // NoInlining because Validate inlines into the span kernels, and this loop
+    // inlined there would compete for their inlining budget; see
+    // SpanDivideKernel.
+    // ================================================================
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool AnyOutOfRange(ReadOnlySpan<Int128> values, DecimalType type)
+    {
+        if (!TryGetBound(type, out Int128 bound)) return false;
+
+#if NET5_0_OR_GREATER
+        // Vector<long>.Count is even wherever SIMD is accelerated, so the top
+        // limbs fall in the same (odd) lanes of every vector.
+        if (Vector.IsHardwareAccelerated && BitConverter.IsLittleEndian
+            && Vector<long>.Count % 2 == 0 && values.Length >= Vector<long>.Count / 2)
+        {
+            long h = (long)(ulong)((bound - Int128.One) >> 64);
+            if (h > 0 && !TopLimbsMayExceed(MemoryMarshal.Cast<Int128, long>(values), h))
+                return false;
+        }
+#endif
+
+        return IndexOfOutOfRange(values, type) >= 0;
+    }
+
+#if NET5_0_OR_GREATER
+    /// <summary>
+    /// Whether any top limb (odd index) of <paramref name="words"/> lies outside
+    /// [-h, h - 1]. False means every element is in range; true means only that
+    /// the exact comparison has to decide.
+    /// </summary>
+    private static bool TopLimbsMayExceed(ReadOnlySpan<long> words, long h)
+    {
+        int lanes = Vector<long>.Count;
+        Span<long> upper = stackalloc long[lanes];
+        Span<long> lower = stackalloc long[lanes];
+        for (int j = 0; j < lanes; j++)
+        {
+            bool top = (j & 1) == 1;
+            upper[j] = top ? h - 1 : long.MaxValue;   // low limbs never trip
+            lower[j] = top ? -h : long.MinValue;
+        }
+        var hi = new Vector<long>(upper);
+        var lo = new Vector<long>(lower);
+
+        ReadOnlySpan<Vector<long>> vv = MemoryMarshal.Cast<long, Vector<long>>(words);
+        Vector<long> acc = Vector<long>.Zero;
+        for (int k = 0; k < vv.Length; k++)
+        {
+            Vector<long> v = vv[k];
+            acc |= Vector.GreaterThan(v, hi) | Vector.LessThan(v, lo);
+        }
+        // A partial last vector is covered by one more vector ending at the last
+        // word, overlapping words already screened. Both the word count and the
+        // lane count are even, so it starts on an element boundary and the top
+        // limbs stay in the odd lanes — the same comparison applies, with no
+        // scalar tail to keep in step (and no tail at all with two lanes).
+        if (words.Length % lanes != 0)
+        {
+            var last = new Vector<long>(words.Slice(words.Length - lanes));
+            acc |= Vector.GreaterThan(last, hi) | Vector.LessThan(last, lo);
+        }
+        return acc != Vector<long>.Zero;
+    }
+#endif
 
     // ================================================================
     // Batch — locate the first offender
