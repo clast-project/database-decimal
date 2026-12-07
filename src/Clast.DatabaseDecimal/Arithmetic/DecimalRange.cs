@@ -4,6 +4,9 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+#if NET8_0_OR_GREATER
+using System.Runtime.Intrinsics;
+#endif
 using Clast.DatabaseDecimal.Values;
 
 namespace Clast.DatabaseDecimal.Arithmetic;
@@ -279,15 +282,243 @@ public static class DecimalRange
     /// <exception cref="OverflowException">Some element needs more than <c>type.Precision</c> digits.</exception>
     public static void Validate(ReadOnlySpan<Int128> values, DecimalType type)
     {
-        if (IndexOfOutOfRange(values, type) >= 0) ThrowOverflow(type);
+        if (AnyOutOfRange(values, type)) ThrowOverflow(type);
     }
 
     /// <summary>Throws if any element does not fit the type's precision.</summary>
     /// <exception cref="OverflowException">Some element needs more than <c>type.Precision</c> digits.</exception>
     public static void Validate(ReadOnlySpan<Int256> values, DecimalType type)
     {
-        if (IndexOfOutOfRange(values, type) >= 0) ThrowOverflow(type);
+        if (AnyOutOfRange(values, type)) ThrowOverflow(type);
     }
+
+    // ================================================================
+    // "Is anything out of range" for Int128 — screen the top limbs with SIMD,
+    // and fall back to the exact comparison only if the screen trips.
+    //
+    // Write max = 10^p - 1 as h·2^64 + l, and an element as v = t·2^64 + u
+    // with t its signed top limb and 0 <= u < 2^64. Then
+    //     t <= h - 1  implies  v <= h·2^64 - 1 <= max, and
+    //     t >= -h     implies  v >= -h·2^64     >= -max,
+    // so every element with -h <= t <= h - 1 is in range, and the screen need
+    // only look at one 64-bit lane in two.
+    //
+    // With h = 0 (p <= 19) that range is empty. At p19, though, max >= 2^63,
+    // so every element whose top limb is the sign extension of its low limb
+    // (v is a long) is in range; TopPairsMayExceed tests that, the same screen
+    // Int256 uses below p58. Below p19 (only reachable by passing an Int64-tier
+    // type) the exact loop runs, as it does when a screen trips.
+    //
+    // On an i9-12900K (.NET 10, 65536 elements, RangeCheckBenchmarks) the
+    // screen takes the check from about 41 us to 13 us, and a 128-bit add with
+    // DecimalOverflow.Throw from 98 us to 72 us; at p19 they go from 48 us to
+    // 19 us and from about 104 us to 77 us. The p38 screen was neutral on an
+    // Apple M4, where Vector<long> has two lanes rather than four (issue #11).
+    //
+    // NoInlining because Validate inlines into the span kernels, and this loop
+    // inlined there would compete for their inlining budget; see
+    // SpanDivideKernel.
+    // ================================================================
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool AnyOutOfRange(ReadOnlySpan<Int128> values, DecimalType type)
+    {
+        if (!TryGetBound(type, out Int128 bound)) return false;
+
+#if NET5_0_OR_GREATER
+        // Vector<long>.Count is even wherever SIMD is accelerated, so the top
+        // limbs fall in the same (odd) lanes of every vector.
+        if (Vector.IsHardwareAccelerated && BitConverter.IsLittleEndian
+            && Vector<long>.Count % 2 == 0 && values.Length >= Vector<long>.Count / 2)
+        {
+            Int128 max = bound - Int128.One;
+            long h = (long)(ulong)(max >> 64);
+            ReadOnlySpan<long> words = MemoryMarshal.Cast<Int128, long>(values);
+            if (h > 0)
+            {
+                if (!TopLimbsMayExceed(words, 2, h)) return false;
+            }
+#if NET8_0_OR_GREATER
+            else if (max > long.MaxValue && Vector<long>.Count <= 4)
+            {
+                // p19: h = 0 but max >= 2^63, so every element that is a
+                // sign-extended long is in range; the low limb needs no bound.
+                if (!TopPairsMayExceed(words, 2, 0L, long.MaxValue)) return false;
+            }
+#endif
+        }
+#endif
+
+        return IndexOfOutOfRange(values, type) >= 0;
+    }
+
+    // ================================================================
+    // "Is anything out of range" for Int256 — the same idea, with two screens.
+    // As longs an element is w0..w3, w3 the signed top limb, and
+    // max = 10^p - 1 has limbs h0..h3.
+    //
+    // p >= 58: h3 > 0, and exactly as for Int128, every element with
+    // -h3 <= w3 <= h3 - 1 is in range.
+    //
+    // p <= 57: h3 = 0 and 2 <= h2 < 2^63 (p >= 39). If w3 is the sign extension
+    // of w2, the upper half is the signed 64-bit s = w2 and v = s·2^128 + r with
+    // 0 <= r < 2^128, so -h2 <= s <= h2 - 1 bounds v to
+    // [-h2·2^128, h2·2^128 - 1], inside [-max, max]. The w3 test needs w2 in
+    // the same lane, which one shuffle swapping adjacent lanes provides. (A
+    // second load one word along did the same but split a cache line on every
+    // other element and was slower than the exact loop on an i9-12900K.)
+    //
+    // On an i9-12900K (.NET 10, 65536 elements) the check goes from about
+    // 40 us to 34 us at p76 and from 51 us to 37 us at p50, and a 256-bit add
+    // with DecimalOverflow.Throw from about 166 us to 160 us and 175 us to
+    // 162 us. At this size the 2 MB span is past L2, and even the screens are
+    // bound by reading it.
+    //
+    // The screens need a vector to hold whole elements, so four or more lanes.
+    // With two (NEON) an element spans two vectors; screening one in two read
+    // as much memory as the exact loop and made it slower on an Apple M4
+    // (Validate at p76: 19.5 us to 30.6 us), so the exact loop runs there.
+    //
+    // Below p39 (only reachable by passing an Int128-tier type) both are 0 and
+    // the exact loop runs, as it does when either screen trips.
+    // ================================================================
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool AnyOutOfRange(ReadOnlySpan<Int256> values, DecimalType type)
+    {
+        if (!TryGetBound(type, out Int256 bound)) return false;
+
+#if NET5_0_OR_GREATER
+        int lanes = Vector<long>.Count;
+        if (Vector.IsHardwareAccelerated && BitConverter.IsLittleEndian && lanes % 4 == 0)
+        {
+            UInt128 upper = (bound - Int256.One).Upper;
+            long h3 = (long)(ulong)(upper >> 64);
+            long h2 = (long)(ulong)upper;
+            ReadOnlySpan<long> words = MemoryMarshal.Cast<Int256, long>(values);
+            if (h3 > 0)
+            {
+                if (words.Length >= lanes && !TopLimbsMayExceed(words, 4, h3)) return false;
+            }
+#if NET8_0_OR_GREATER
+            else if (h2 > 0 && lanes <= 4)
+            {
+                if (words.Length >= lanes && !TopPairsMayExceed(words, 4, RangeBias(h2), RangeLimit(h2))) return false;
+            }
+#endif
+        }
+#endif
+
+        return IndexOfOutOfRange(values, type) >= 0;
+    }
+
+#if NET5_0_OR_GREATER
+    // The screens test each lane with a single signed compare, since on x64
+    // vpcmpgtq (like the shuffle below) issues on one port only and two
+    // compares per vector made the loops port-bound rather than memory-bound.
+    // For a range, -h <= x <= h - 1 is (ulong)(x + h) <= 2h - 1, and adding
+    // long.MinValue to both sides turns that unsigned compare into a signed
+    // one: the lane trips when x + bias > limit, with bias = h + MinValue and
+    // limit = 2h - 1 + MinValue (wrapping). A lane with bias 0 and limit
+    // MaxValue never trips.
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long RangeBias(long h) => unchecked(h + long.MinValue);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long RangeLimit(long h) => unchecked(2 * h - 1 + long.MinValue);
+
+    /// <summary>
+    /// Whether the top limb of any element of <paramref name="limbs"/> words
+    /// lies outside [-h, h - 1]. False means every element is in range; true
+    /// means only that the exact comparison has to decide.
+    /// </summary>
+    /// <remarks>
+    /// The lane count is a multiple of <paramref name="limbs"/>, so every
+    /// vector holds whole elements and has its top limbs in the same lanes.
+    /// </remarks>
+    private static bool TopLimbsMayExceed(ReadOnlySpan<long> words, int limbs, long h)
+    {
+        int lanes = Vector<long>.Count;
+        Span<long> biases = stackalloc long[lanes];
+        Span<long> limits = stackalloc long[lanes];
+        for (int j = 0; j < lanes; j++)
+        {
+            bool top = j % limbs == limbs - 1;
+            biases[j] = top ? RangeBias(h) : 0L;
+            limits[j] = top ? RangeLimit(h) : long.MaxValue;   // other limbs never trip
+        }
+        var bias = new Vector<long>(biases);
+        var limit = new Vector<long>(limits);
+
+        ReadOnlySpan<Vector<long>> vv = MemoryMarshal.Cast<long, Vector<long>>(words);
+        Vector<long> acc = Vector<long>.Zero;
+        for (int k = 0; k < vv.Length; k++)
+            acc |= Vector.GreaterThan(vv[k] + bias, limit);
+        // A partial last vector is covered by one more vector ending at the last
+        // word, overlapping words already screened. Both counts are multiples of
+        // the element size, so it starts on an element boundary and the same
+        // lanes apply, with no scalar tail to keep in step.
+        if (words.Length % lanes != 0)
+            acc |= Vector.GreaterThan(new Vector<long>(words.Slice(words.Length - lanes)) + bias, limit);
+        return acc != Vector<long>.Zero;
+    }
+
+#if NET8_0_OR_GREATER
+    /// <summary>
+    /// Whether the top two limbs (t, the top, and u below it) of any element
+    /// of <paramref name="limbs"/> words may fail to be a sign-extended u in
+    /// the range given by <paramref name="lowBias"/> and
+    /// <paramref name="lowLimit"/>: true if some u is out of that range, or
+    /// some t is not the sign extension of its u. False means every element is
+    /// in range; true means only that the exact comparison has to decide. For
+    /// two or four lanes, a multiple of <paramref name="limbs"/>.
+    /// </summary>
+    /// <remarks>
+    /// Swapping adjacent lanes (one in-register shuffle) puts each u beside
+    /// its t. In the t lane, t + (u >>> 63) is zero exactly when t is the sign
+    /// extension of u, and with bias and limit both long.MinValue the common
+    /// compare trips on anything else. The loop and the partial last vector
+    /// are as in <see cref="TopLimbsMayExceed"/>.
+    /// </remarks>
+    private static bool TopPairsMayExceed(ReadOnlySpan<long> words, int limbs, long lowBias, long lowLimit)
+    {
+        int lanes = Vector<long>.Count;
+        Span<long> biases = stackalloc long[lanes];
+        Span<long> limits = stackalloc long[lanes];
+        Span<long> mask = stackalloc long[lanes];
+        for (int j = 0; j < lanes; j++)
+        {
+            int limb = j % limbs;
+            bool u = limb == limbs - 2, t = limb == limbs - 1;
+            biases[j] = u ? lowBias : t ? long.MinValue : 0L;
+            limits[j] = u ? lowLimit : t ? long.MinValue : long.MaxValue;
+            mask[j] = t ? -1L : 0L;
+        }
+        var bias = new Vector<long>(biases);
+        var limit = new Vector<long>(limits);
+        var top = new Vector<long>(mask);
+
+        ReadOnlySpan<Vector<long>> vv = MemoryMarshal.Cast<long, Vector<long>>(words);
+        Vector<long> acc = Vector<long>.Zero;
+        for (int k = 0; k < vv.Length; k++)
+            acc |= TopPairTrips(vv[k], bias, limit, top);
+        if (words.Length % lanes != 0)
+            acc |= TopPairTrips(new Vector<long>(words.Slice(words.Length - lanes)), bias, limit, top);
+        return acc != Vector<long>.Zero;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector<long> TopPairTrips(Vector<long> v, Vector<long> bias, Vector<long> limit, Vector<long> top) =>
+        Vector.GreaterThan(v + (Vector.ShiftRightLogical(SwapAdjacentLanes(v), 63) & top) + bias, limit);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector<long> SwapAdjacentLanes(Vector<long> v) =>
+        Vector<long>.Count == 4
+            ? Vector256.Shuffle(v.AsVector256(), Vector256.Create(1L, 0L, 3L, 2L)).AsVector()
+            : Vector128.Shuffle(v.AsVector128(), Vector128.Create(1L, 0L)).AsVector();
+#endif
+#endif
 
     // ================================================================
     // Batch — locate the first offender
