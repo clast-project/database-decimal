@@ -26,8 +26,8 @@ public class WideRangeCheckTests
     // Int128 (2 words): 1 element is below one vector for 4 and 8 lanes;
     // 2 elements fill one 4-lane vector exactly; 70 of 71 (142 words) is
     // reached only by the overlapping last vector for 4 and 8 lanes.
-    // Int256 (4 words): with 2 lanes each element spans two vectors, and only
-    // the second is screened; with 4 lanes each element is one vector; with 8,
+    // Int256 (4 words): with 2 lanes there is no screen and the exact loop
+    // runs; with 4 lanes each element is one vector; with 8,
     // 70 of 71 is again in the overlapping last vector. Index 0 is always in
     // the vector body. Lengths past 64 put the offender's mask bit outside
     // word 0.

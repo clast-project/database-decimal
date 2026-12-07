@@ -374,6 +374,11 @@ public static class DecimalRange
     // 162 us. At this size the 2 MB span is past L2, and even the screens are
     // bound by reading it.
     //
+    // The screens need a vector to hold whole elements, so four or more lanes.
+    // With two (NEON) an element spans two vectors; screening one in two read
+    // as much memory as the exact loop and made it slower on an Apple M4
+    // (Validate at p76: 19.5 us to 30.6 us), so the exact loop runs there.
+    //
     // Below p39 (only reachable by passing an Int128-tier type) both are 0 and
     // the exact loop runs, as it does when either screen trips.
     // ================================================================
@@ -385,7 +390,7 @@ public static class DecimalRange
 
 #if NET5_0_OR_GREATER
         int lanes = Vector<long>.Count;
-        if (Vector.IsHardwareAccelerated && BitConverter.IsLittleEndian && (lanes == 2 || lanes % 4 == 0))
+        if (Vector.IsHardwareAccelerated && BitConverter.IsLittleEndian && lanes % 4 == 0)
         {
             UInt128 upper = (bound - Int256.One).Upper;
             long h3 = (long)(ulong)(upper >> 64);
@@ -429,20 +434,17 @@ public static class DecimalRange
     /// means only that the exact comparison has to decide.
     /// </summary>
     /// <remarks>
-    /// The lane count and <paramref name="limbs"/> are powers of two. When a
-    /// vector holds whole elements, every vector has its top limbs in the same
-    /// lanes. When it holds half an element (Int256 with two lanes), only the
-    /// second vector of each element has a top limb, and the others are skipped.
+    /// The lane count is a multiple of <paramref name="limbs"/>, so every
+    /// vector holds whole elements and has its top limbs in the same lanes.
     /// </remarks>
     private static bool TopLimbsMayExceed(ReadOnlySpan<long> words, int limbs, long h)
     {
         int lanes = Vector<long>.Count;
-        int stride = Math.Max(1, limbs / lanes);
         Span<long> biases = stackalloc long[lanes];
         Span<long> limits = stackalloc long[lanes];
         for (int j = 0; j < lanes; j++)
         {
-            bool top = ((stride - 1) * lanes + j) % limbs == limbs - 1;
+            bool top = j % limbs == limbs - 1;
             biases[j] = top ? RangeBias(h) : 0L;
             limits[j] = top ? RangeLimit(h) : long.MaxValue;   // other limbs never trip
         }
@@ -451,13 +453,12 @@ public static class DecimalRange
 
         ReadOnlySpan<Vector<long>> vv = MemoryMarshal.Cast<long, Vector<long>>(words);
         Vector<long> acc = Vector<long>.Zero;
-        for (int k = stride - 1; k < vv.Length; k += stride)
+        for (int k = 0; k < vv.Length; k++)
             acc |= Vector.GreaterThan(vv[k] + bias, limit);
         // A partial last vector is covered by one more vector ending at the last
-        // word, overlapping words already screened. It only arises when a vector
-        // holds whole elements; both counts are then multiples of the element
-        // size, so it starts on an element boundary and the same lanes apply,
-        // with no scalar tail to keep in step.
+        // word, overlapping words already screened. Both counts are multiples of
+        // the element size, so it starts on an element boundary and the same
+        // lanes apply, with no scalar tail to keep in step.
         if (words.Length % lanes != 0)
             acc |= Vector.GreaterThan(new Vector<long>(words.Slice(words.Length - lanes)) + bias, limit);
         return acc != Vector<long>.Zero;
@@ -471,7 +472,7 @@ public static class DecimalRange
     /// <paramref name="lowLimit"/>: true if some u is out of that range, or
     /// some t is not the sign extension of its u. False means every element is
     /// in range; true means only that the exact comparison has to decide. For
-    /// two or four lanes.
+    /// two or four lanes, a multiple of <paramref name="limbs"/>.
     /// </summary>
     /// <remarks>
     /// Swapping adjacent lanes (one in-register shuffle) puts each u beside
@@ -483,13 +484,12 @@ public static class DecimalRange
     private static bool TopPairsMayExceed(ReadOnlySpan<long> words, int limbs, long lowBias, long lowLimit)
     {
         int lanes = Vector<long>.Count;
-        int stride = Math.Max(1, limbs / lanes);
         Span<long> biases = stackalloc long[lanes];
         Span<long> limits = stackalloc long[lanes];
         Span<long> mask = stackalloc long[lanes];
         for (int j = 0; j < lanes; j++)
         {
-            int limb = ((stride - 1) * lanes + j) % limbs;
+            int limb = j % limbs;
             bool u = limb == limbs - 2, t = limb == limbs - 1;
             biases[j] = u ? lowBias : t ? long.MinValue : 0L;
             limits[j] = u ? lowLimit : t ? long.MinValue : long.MaxValue;
@@ -501,7 +501,7 @@ public static class DecimalRange
 
         ReadOnlySpan<Vector<long>> vv = MemoryMarshal.Cast<long, Vector<long>>(words);
         Vector<long> acc = Vector<long>.Zero;
-        for (int k = stride - 1; k < vv.Length; k += stride)
+        for (int k = 0; k < vv.Length; k++)
             acc |= TopPairTrips(vv[k], bias, limit, top);
         if (words.Length % lanes != 0)
             acc |= TopPairTrips(new Vector<long>(words.Slice(words.Length - lanes)), bias, limit, top);
